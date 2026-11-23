@@ -1,7 +1,8 @@
 """RSU application: wires rsu_core.py to MQTT, SQS, SNS and HTTP.
 
 Environment variables are listed in docs/CONTRACTS.md section 10. Extra, for local tests only:
-  START_BROKER=0     do not start Mosquitto (use an external broker on localhost:1883)
+  START_BROKER=0     do not start Mosquitto (use an external broker on MQTT_HOST:MQTT_PORT)
+  MQTT_HOST, MQTT_PORT  address of that broker (default localhost:1883), e.g. two RSUs as processes on one laptop
   UPLINK_DRY_RUN=1   log events instead of sending them to SQS (no AWS needed)
 """
 import asyncio
@@ -33,9 +34,11 @@ BUFFER_MAX = int(os.environ.get("BUFFER_MAX", "5000"))
 LOCAL_BRAKE_DECEL = float(os.environ.get("LOCAL_BRAKE_DECEL", "4"))
 DRY_RUN = os.environ.get("UPLINK_DRY_RUN", "0") == "1"
 SCHEMA_DIR = Path(os.environ.get("SCHEMA_DIR", "schema"))
-MQTT_HOST, MQTT_PORT = "localhost", 1883   # the broker lives inside this container
+# the broker lives in this container; MQTT_HOST/MQTT_PORT only matter for local runs without Docker
+MQTT_HOST, MQTT_PORT = os.environ.get("MQTT_HOST", "localhost"), int(os.environ.get("MQTT_PORT", "1883"))
 
 mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"rsu-app-{RSU_ID}")
+subscription = {"endpoint": None, "confirmed": False}     # SNS subscription state, shown in /stats
 
 
 def publish_alert(alert):
@@ -125,9 +128,17 @@ def uplink_loop():
 
 
 def density_loop():
+    last = {}
     while True:
         time.sleep(AGG_WINDOW_S)
-        rsu.flush_density()
+        density = rsu.flush_density()
+        s = rsu.snapshot()
+        if density or s["received"] != last.get("received"):   # one activity line per window (quiet when idle)
+            log.info("window: %d density events | received=%d invalid=%d duplicate=%d forwarded=%d buffered=%d "
+                     "local_alerts=%d cloud_alerts_relayed=%d uplink_up=%s", len(density), s["received"],
+                     s["invalid"], s["duplicate"], s["forwarded"], s["buffered"], s["local_alerts"],
+                     s["cloud_alerts_relayed"], s["uplink_up"])
+        last = s
 
 
 # ---- alert path: SNS -> RSU (HTTP) --------------------------------------------------------------
@@ -144,19 +155,46 @@ def imds_public_ip():
         return None
 
 
-def subscribe_to_alerts():
+def sns_endpoint_url():
+    """Endpoint this RSU subscribes to SNS. SNS_ENDPOINT overrides it (e.g. an https:// URL behind a TLS proxy).
+    The ?rsu=<id> marker lets the RSU recognise (and remove) its own subscriptions from earlier public IPs."""
+    if os.environ.get("SNS_ENDPOINT"):
+        return os.environ["SNS_ENDPOINT"]
     host = os.environ.get("PUBLIC_HOST") or imds_public_ip()
     port = os.environ.get("PUBLIC_HTTP_PORT", "8080")
-    if not host or not port:
-        log.warning("PUBLIC_HOST / PUBLIC_HTTP_PORT not set: NOT subscribing to SNS")
+    return f"http://{host}:{port}/sns?rsu={RSU_ID}" if host and port else None
+
+
+def remove_stale_subscriptions(sns, topic_arn, endpoint):
+    """Unsubscribe this RSU's confirmed subscriptions that point to an old address (the public IP changes after
+    every Learner Lab stop/start). Unconfirmed ones cannot be removed; SNS deletes them after 3 days."""
+    try:
+        for page in sns.get_paginator("list_subscriptions_by_topic").paginate(TopicArn=topic_arn):
+            for sub in page["Subscriptions"]:
+                ep, sub_arn = sub.get("Endpoint", ""), sub.get("SubscriptionArn", "")
+                if ep.endswith(f"rsu={RSU_ID}") and ep != endpoint and sub_arn.startswith("arn:"):
+                    sns.unsubscribe(SubscriptionArn=sub_arn)
+                    log.info("removed stale SNS subscription %s", ep)
+    except Exception as e:
+        log.warning("could not clean old SNS subscriptions (%s)", e)
+
+
+def subscribe_to_alerts():
+    endpoint = sns_endpoint_url()
+    if not endpoint:
+        log.warning("PUBLIC_HOST not set and no EC2 metadata: NOT subscribing to SNS")
         return
     time.sleep(3)                                  # let the HTTP server start: SNS calls /sns right away
     sns = boto3.client("sns")
     for _ in range(30):
         try:
             arn = sns.create_topic(Name=ALERTS_TOPIC)["TopicArn"]   # idempotent: returns the existing topic
-            sns.subscribe(TopicArn=arn, Protocol="http", Endpoint=f"http://{host}:{port}/sns")
-            log.info("subscribed http://%s:%s/sns to %s", host, port, arn)
+            resp = sns.subscribe(TopicArn=arn, Protocol=urlparse(endpoint).scheme, Endpoint=endpoint) or {}
+            subscription["endpoint"] = endpoint
+            # an already confirmed subscription comes back with its ARN; a new one says "pending confirmation"
+            subscription["confirmed"] = str(resp.get("SubscriptionArn", "")).startswith("arn:")
+            log.info("subscribed %s to %s", endpoint, arn)
+            remove_stale_subscriptions(sns, arn, endpoint)
             return
         except Exception as e:
             log.warning("SNS subscribe failed (%s), retrying in 10s", e)
@@ -191,7 +229,7 @@ def health():
 
 @app.get("/stats")
 def stats():
-    return rsu.snapshot()
+    return {**rsu.snapshot(), "sns_endpoint": subscription["endpoint"], "sns_confirmed": subscription["confirmed"]}
 
 
 @app.post("/admin/uplink")
@@ -211,12 +249,13 @@ async def sns_endpoint(request: Request):
         raise HTTPException(400, "body is not JSON")
     if not str(body.get("TopicArn", "")).endswith(":" + ALERTS_TOPIC):
         raise HTTPException(403, "unexpected topic")
-    kind = request.headers.get("x-amz-sns-message-type")
+    kind = request.headers.get("x-amz-sns-message-type") or body.get("Type")   # SNS sends both; some emulators only Type
     if kind == "SubscriptionConfirmation":
         url = urlparse(body.get("SubscribeURL", ""))
         if url.scheme != "https" or not (url.hostname or "").endswith(".amazonaws.com"):
             raise HTTPException(400, "bad SubscribeURL")
         await asyncio.to_thread(urllib.request.urlopen, body["SubscribeURL"], None, 5)
+        subscription["confirmed"] = True
         log.info("SNS subscription confirmed")
     elif kind == "Notification":
         try:

@@ -1,0 +1,56 @@
+# Whole system on one laptop, with AWS (SQS, SNS, DynamoDB) emulated by moto. For development, for checking a
+# change before pushing, and as the fallback of the live demo if AWS fails (see DEMO_GUIDE.md).
+#
+#   docker compose -f docker-compose.local.yml up --build -d
+#   python -m simulator --transport mqtt --rsu1 localhost:1883 --rsu2 localhost:1884 --time-scale 5
+#
+# V2X-SERVICE dashboard http://localhost:8090 | RSU stats http://localhost:8080/stats, http://localhost:8081/stats
+# Stop and delete everything:  docker compose -f docker-compose.local.yml down
+x-aws-env: &aws-env
+  AWS_ACCESS_KEY_ID: local
+  AWS_SECRET_ACCESS_KEY: local
+  AWS_DEFAULT_REGION: us-east-1
+  AWS_ENDPOINT_URL: http://aws:5000      # every boto3 call goes to the emulator, never to real AWS
+
+services:
+  aws:
+    image: v2x-local-aws
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM python:3.12-slim
+        RUN pip install --no-cache-dir "moto[server]==5.2.5"
+        COPY infra/aws/bootstrap.py infra/local/init_local.py /opt/v2x/
+    command: ["moto_server", "-H", "0.0.0.0", "-p", "5000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/moto-api/')"]
+      interval: 2s
+      retries: 30
+
+  init:
+    image: v2x-local-aws
+    command: ["python", "/opt/v2x/init_local.py"]
+    environment: *aws-env
+    depends_on:
+      aws: {condition: service_healthy}
+
+  rsu-1:
+    build: {context: ., dockerfile: services/rsu/Dockerfile}
+    environment: {<<: *aws-env, RSU_ID: rsu-1, PUBLIC_HOST: rsu-1}   # SNS (the emulator) calls http://rsu-1:8080/sns
+    ports: ["1883:1883", "8080:8080"]
+    depends_on:
+      init: {condition: service_completed_successfully}
+
+  rsu-2:
+    build: {context: ., dockerfile: services/rsu/Dockerfile}
+    environment: {<<: *aws-env, RSU_ID: rsu-2, PUBLIC_HOST: rsu-2}
+    ports: ["1884:1883", "8081:8080"]
+    depends_on:
+      init: {condition: service_completed_successfully}
+
+  v2x-service:
+    build: {context: ., dockerfile: services/v2x-service/Dockerfile}
+    environment: *aws-env
+    ports: ["8090:8080"]
+    depends_on:
+      init: {condition: service_completed_successfully}

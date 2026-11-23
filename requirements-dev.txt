@@ -1,0 +1,6 @@
+# Everything the test suite needs (CI installs this file). Runtime pins match the service/RSU/simulator files.
+-r simulator/requirements.txt
+-r services/rsu/requirements.txt
+pytest==8.3.3
+httpx==0.28.1
+moto[server]==5.2.5

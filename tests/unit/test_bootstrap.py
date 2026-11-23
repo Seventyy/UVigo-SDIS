@@ -27,12 +27,12 @@ def aws(monkeypatch):
         yield ami
 
 
-def instances_by_role():
+def instances_by_tag(key="Name"):
     ec2 = boto3.client("ec2", region_name=REGION)
     out = {}
     for r in ec2.describe_instances()["Reservations"]:
         for i in r["Instances"]:
-            out.setdefault(next(t["Value"] for t in i["Tags"] if t["Key"] == "Role"), []).append(i)
+            out.setdefault(next(t["Value"] for t in i["Tags"] if t["Key"] == key), []).append(i)
     return out
 
 
@@ -42,6 +42,8 @@ def test_creates_everything(aws):
     url = sqs.get_queue_url(QueueName="v2x-events")["QueueUrl"]
     redrive = json.loads(sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["RedrivePolicy"])["Attributes"]["RedrivePolicy"])
     assert redrive["maxReceiveCount"] in (5, "5") and "v2x-events-dlq" in redrive["deadLetterTargetArn"]
+    attrs = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["All"])["Attributes"]
+    assert attrs["ReceiveMessageWaitTimeSeconds"] == "20" and attrs["VisibilityTimeout"] == "30"
 
     ddb = boto3.client("dynamodb", region_name=REGION)
     assert set(boto3.resource("dynamodb", region_name=REGION).meta.client.list_tables()["TableNames"]) >= {"v2x-events", "v2x-windows", "v2x-alerts"}
@@ -53,13 +55,16 @@ def test_creates_everything(aws):
     repos = {r["repositoryName"] for r in boto3.client("ecr", region_name=REGION).describe_repositories()["repositories"]}
     assert repos == {"v2x-service", "v2x-rsu"}
 
-    roles = instances_by_role()
-    assert set(roles) == {"v2x-service", "rsu-1", "rsu-2"} and all(len(v) == 1 for v in roles.values())
+    names = instances_by_tag("Name")
+    assert set(names) == {"v2x-service", "rsu-1", "rsu-2"} and all(len(v) == 1 for v in names.values())
+    roles = instances_by_tag("Role")
+    assert len(roles["rsu"]) == 2 and len(roles["v2x-service"]) == 1     # CI deploys both RSUs with Role=rsu
     ec2 = boto3.client("ec2", region_name=REGION)
-    for role in ("rsu-1", "rsu-2"):
-        inst = roles[role][0]
+    for name in ("rsu-1", "rsu-2"):
+        inst = names[name][0]
         user_data = base64.b64decode(ec2.describe_instance_attribute(InstanceId=inst["InstanceId"], Attribute="userData")["UserData"]["Value"]).decode()
-        assert f'RSU_ID="{role}"' in user_data and "__RSU_ID__" not in user_data
+        assert f'RSU_ID="{name}"' in user_data and "__RSU_ID__" not in user_data and "\r" not in user_data
+        assert {"Key": "RsuId", "Value": name} in inst["Tags"]
         assert inst["MetadataOptions"]["HttpPutResponseHopLimit"] == 2
     rsu_sg = ec2.describe_security_groups(Filters=[{"Name": "group-name", "Values": ["v2x-rsu-sg"]}])["SecurityGroups"][0]
     assert {p["FromPort"] for p in rsu_sg["IpPermissions"]} == {1883, 8080}
@@ -68,4 +73,4 @@ def test_creates_everything(aws):
 def test_running_twice_creates_nothing_new(aws):
     bootstrap.main(["--ami", aws])
     bootstrap.main(["--ami", aws])
-    assert all(len(v) == 1 for v in instances_by_role().values())
+    assert all(len(v) == 1 for v in instances_by_tag("Name").values())

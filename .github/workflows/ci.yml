@@ -1,129 +1,116 @@
 name: V2X CI/CD
 
+# Every push and pull request: run the tests and build both images.
+# Push to main (or a tag), or a manual run on main: also push both images to ECR, tagged with the commit SHA
+# (and the tag name). On main: then deploy that SHA to the EC2 instances through SSM (Role=v2x-service and Role=rsu).
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  SERVICE_REPO: v2x-service
+  RSU_REPO: v2x-rsu
 
 jobs:
   tests:
     name: Tests
     runs-on: ubuntu-24.04
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-
-      - name: Upgrade pip
-        run: python -m pip install --upgrade pip
-
       - name: Install test dependencies
-        run: pip install pytest jsonschema -r simulator/requirements.txt
-
-      - name: Run tests
-        run: pytest
-
-      - name: Build V2X-SERVICE Docker image
         run: |
-          docker build \
-            -f services/v2x-service/Dockerfile \
-            -t v2x-service:ci \
-            .
-      
-      # From here on, only main or Git tags publish to AWS
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Unit and contract tests
+        run: pytest -q
 
+  e2e:
+    # Local end-to-end path (simulator -> Mosquitto -> 2 RSUs -> SQS -> V2X-SERVICE -> SNS -> RSUs -> simulator)
+    # against moto, an AWS emulator. Informative: the build and the deployment do not wait for it.
+    name: End-to-end test (local, emulated AWS)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install Mosquitto and dependencies
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q mosquitto
+          pip install -r requirements-dev.txt -r services/v2x-service/requirements.txt
+      - name: End-to-end test
+        run: V2X_E2E=1 pytest -q tests/integration
+
+  images:
+    name: Build (and publish) images
+    needs: tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build RSU image
+        run: docker build -f services/rsu/Dockerfile -t v2x-rsu:ci .
+
+      - name: Build V2X-SERVICE image
+        run: docker build -f services/v2x-service/Dockerfile -t v2x-service:ci .
+
+      # From here on, only main or Git tags publish to AWS
       - name: Configure AWS credentials
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
         uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          aws-region: ${{ vars.AWS_REGION }}
-
-      - name: Verify AWS credentials
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
-        run: aws sts get-caller-identity
+          aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to Amazon ECR
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Tag Docker image with Git SHA
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+      - name: Push both images tagged with the commit SHA
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
         env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
-          IMAGE_TAG: ${{ github.sha }}
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          SHA: ${{ github.sha }}
         run: |
-          docker tag v2x-service:ci \
-            $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          for repo in "$RSU_REPO" "$SERVICE_REPO"; do
+            docker tag "$repo:ci" "$REGISTRY/$repo:$SHA"
+            docker push "$REGISTRY/$repo:$SHA"
+          done
 
-      - name: Push Docker image to ECR
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+      - name: Push the release tag as well
+        if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/')
         env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
-          IMAGE_TAG: ${{ github.sha }}
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          RELEASE: ${{ github.ref_name }}
         run: |
-          docker push \
-            $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          for repo in "$RSU_REPO" "$SERVICE_REPO"; do
+            docker tag "$repo:ci" "$REGISTRY/$repo:$RELEASE"
+            docker push "$REGISTRY/$repo:$RELEASE"
+          done
 
-      - name: Tag release image
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          docker tag v2x-service:ci \
-            $ECR_REGISTRY/$ECR_REPOSITORY:$RELEASE_TAG
-
-          docker push \
-            $ECR_REGISTRY/$ECR_REPOSITORY:$RELEASE_TAG
   deploy:
-    name: Deploy V2X-SERVICE to EC2
-    needs: tests
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: Deploy to EC2 (SSM)
+    needs: images
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-
     steps:
+      - uses: actions/checkout@v5
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          aws-region: ${{ vars.AWS_REGION }}
+          aws-region: ${{ env.AWS_REGION }}
 
-      - name: Find the V2X-SERVICE instance
-        id: instance
-        run: |
-          IID=$(aws ec2 describe-instances \
-            --filters Name=tag:Role,Values=v2x-service Name=instance-state-name,Values=running \
-            --query 'Reservations[0].Instances[0].InstanceId' --output text)
-          if [ -z "$IID" ] || [ "$IID" = "None" ]; then
-            echo "No running v2x-service instance (lab session off or instance stopped)"; exit 1
-          fi
-          echo "id=$IID" >> "$GITHUB_OUTPUT"
-
-      - name: Run deploy.sh on the instance through SSM
-        env:
-          IID: ${{ steps.instance.outputs.id }}
-          IMAGE_TAG: ${{ github.sha }}
-        run: |
-          CMD=$(aws ssm send-command --document-name AWS-RunShellScript --instance-ids "$IID" \
-            --parameters "commands=[\"/opt/v2x/deploy.sh $IMAGE_TAG\"]" \
-            --query Command.CommandId --output text)
-          aws ssm wait command-executed --command-id "$CMD" --instance-id "$IID" || true
-          aws ssm get-command-invocation --command-id "$CMD" --instance-id "$IID" \
-            --query StandardOutputContent --output text
-          STATUS=$(aws ssm get-command-invocation --command-id "$CMD" --instance-id "$IID" \
-            --query Status --output text)
-          echo "SSM status: $STATUS"
-          test "$STATUS" = "Success"
+      - name: Deploy V2X-SERVICE (Role=v2x-service) and both RSUs (Role=rsu)
+        run: bash infra/scripts/deploy.sh "${{ github.sha }}" all

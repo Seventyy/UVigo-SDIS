@@ -93,7 +93,8 @@ class Simulator:
 
     def _periodic(self, key, kind):
         """True when source `key` must emit a periodic `kind` event now."""
-        due = self.next_emit.get(key, 0.0)
+        due = self.next_emit.get(key, self.t)    # a source that appears later (the emergency vehicle) starts now,
+        #                                          instead of emitting at every step until it catches up from t = 0
         if self.t + 1e-9 >= due:
             self.next_emit[key] = due + 1.0 / self._rate(kind)
             return True

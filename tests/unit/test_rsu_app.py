@@ -84,10 +84,36 @@ def test_subscribes_to_sns_with_default_port_8080(monkeypatch):
 
         def subscribe(self, **kw):
             calls.update(kw)
+            return {"SubscriptionArn": "pending confirmation"}
 
+        def get_paginator(self, name):
+            assert name == "list_subscriptions_by_topic"
+            subs = [{"Endpoint": "http://9.9.9.9:8080/sns?rsu=rsu-1", "SubscriptionArn": TOPIC + ":old-rsu-1"},
+                    {"Endpoint": "http://8.8.8.8:8080/sns?rsu=rsu-2", "SubscriptionArn": TOPIC + ":rsu-2"},
+                    {"Endpoint": "http://7.7.7.7:8080/sns?rsu=rsu-1", "SubscriptionArn": "PendingConfirmation"},
+                    {"Endpoint": "http://3.4.5.6:8080/sns?rsu=rsu-1", "SubscriptionArn": TOPIC + ":current"}]
+            return type("P", (), {"paginate": lambda self, **kw: [{"Subscriptions": subs}]})()
+
+        def unsubscribe(self, SubscriptionArn):
+            removed.append(SubscriptionArn)
+
+    removed = []
     monkeypatch.setenv("PUBLIC_HOST", "3.4.5.6")
     monkeypatch.delenv("PUBLIC_HTTP_PORT", raising=False)
+    monkeypatch.delenv("SNS_ENDPOINT", raising=False)
     monkeypatch.setattr(rsu_app.time, "sleep", lambda s: None)
     monkeypatch.setattr(rsu_app.boto3, "client", lambda name: FakeSns())
     rsu_app.subscribe_to_alerts()
-    assert calls == {"TopicArn": TOPIC, "Protocol": "http", "Endpoint": "http://3.4.5.6:8080/sns"}
+    assert calls == {"TopicArn": TOPIC, "Protocol": "http", "Endpoint": "http://3.4.5.6:8080/sns?rsu=rsu-1"}
+    assert removed == [TOPIC + ":old-rsu-1"]          # only this RSU's confirmed subscription to an old IP
+
+
+def test_sns_endpoint_override_selects_the_protocol(monkeypatch):
+    monkeypatch.setenv("SNS_ENDPOINT", "https://rsu-1.example.org/sns?rsu=rsu-1")
+    assert rsu_app.sns_endpoint_url() == "https://rsu-1.example.org/sns?rsu=rsu-1"
+
+
+def test_notification_without_type_header_uses_the_body_type(client):
+    r = client.post("/sns", content=notification(dict(ALERT, alert_id="brake:nohdr")),
+                    headers={"content-type": "text/plain"})
+    assert r.status_code == 200 and json.loads(client.published[-1][1])["alert_id"] == "brake:nohdr"

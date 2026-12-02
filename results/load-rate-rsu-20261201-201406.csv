@@ -1,0 +1,4 @@
+condition,run_id,sim_wall_s,published,edge_msgs_per_s,rsu_received,rsu_forwarded,stored_total,cloud_events_per_s,p50_ms,p95_ms,density_p95_ms,max_queue_depth,drain_s,errors,error_rate,rsu_dropped_overflow,consistent,cpu_rsu-1,cpu_rsu-2,cpu_v2x-service
+baseline,20261201-201037-accident-s9891,41.7,1556,37.3,1556,124,124,2.97,599,1996,935,14,0.7,0,0.0,0,True,v2x-rsu 1.07% 62.22MiB / 1.865GiB,v2x-rsu 2.16% 62.3MiB / 1.865GiB,v2x-service 0.17% 61.77MiB / 1.865GiB
+rate=3,20261201-201135-accident-s95057,35.2,4647,132.0,4647,179,179,5.09,1356,3128,869,63,17.1,0,0.0,0,True,v2x-rsu 6.55% 62.6MiB / 1.865GiB,v2x-rsu 7.05% 62.49MiB / 1.865GiB,v2x-service 0.16% 61.73MiB / 1.865GiB
+rate=9,20261201-201244-accident-s12094,42.5,13806,324.8,13806,222,222,5.22,18788,21946,3748,114,17.7,0,0.0,0,True,v2x-rsu 3.53% 62.83MiB / 1.865GiB,v2x-rsu 21.81% 62.85MiB / 1.865GiB,v2x-service 33.49% 61.82MiB / 1.865GiB

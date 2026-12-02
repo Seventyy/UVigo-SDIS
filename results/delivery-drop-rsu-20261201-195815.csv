@@ -1,0 +1,4 @@
+condition,run_id,generated,dropped_injected,duplicated_injected,published,distinct_sent,rsu_received,rsu_duplicate,rsu_invalid,rsu_accepted,rsu_forwarded,rsu_dropped_overflow,rsu_local_alerts,rsu_cloud_alerts_relayed,edge_lost,critical_sent,critical_stored,lost,unexpected_stored,density_stored,alerts_expected,alerts_stored,consistent,p50_ms,p95_ms,local_alert_p50_ms,cloud_alert_p50_ms,max_queue_depth,drain_s,dead_letter
+baseline,20261201-195525-accident-s38558,2275,0,0,1555,1555,1555,0,0,1555,123,0,3,2,0,39,39,0,0,84,2,2,True,297,999,189,463,10,3.2,0
+drop=0.1,20261201-195618-accident-s86198,2273,231,0,1392,1392,1392,0,0,1392,108,0,0,0,0,30,30,0,0,78,0,0,True,462,952,,,7,2.9,0
+drop=0.3,20261201-195715-accident-s61364,2275,670,0,1095,1095,1095,0,0,1095,110,0,2,2,0,26,26,0,0,84,1,1,True,203,475,302,358,5,7.6,0
